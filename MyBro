@@ -1,0 +1,701 @@
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+    getAuth, 
+    signInAnonymously, 
+    signInWithCustomToken, 
+    onAuthStateChanged 
+} from 'firebase/auth';
+import { 
+    getFirestore, 
+    doc, 
+    getDoc,
+    addDoc, 
+    updateDoc, 
+    onSnapshot, 
+    collection, 
+    query, 
+    limit,
+    serverTimestamp,
+    setLogLevel,
+    setDoc
+} from 'firebase/firestore';
+import { AlertTriangle, Home, CheckCircle, ListTodo, User, QrCode, Mail, Link } from 'lucide-react';
+
+
+// --- GLOBAL FIREBASE CONFIGURATION ---
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+
+const App = () => {
+    // --- STATE MANAGEMENT ---
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [isAuthReady, setIsAuthReady] = useState(false);
+    const [view, setView] = useState('Home');
+    const [isLoading, setIsLoading] = useState(true);
+    const [recentHazards, setRecentHazards] = useState([]);
+    const [myCheckIns, setMyCheckIns] = useState([]);
+    const [appConfig, setAppConfig] = useState(null); // New state for dynamic configuration
+    
+    // Global message banner for success/error/sharing
+    const [message, setMessage] = useState(null); 
+    
+    // QR Code Specific States
+    const [isScanning, setIsScanning] = useState(false);
+    const [scannedLocation, setScannedLocation] = useState('');
+    
+    // Ref to hold the scanner instance
+    const scannerRef = useRef(null);
+    
+    // --- UTILITY FUNCTIONS ---
+    
+    const CONFIG_DOC_PATH = `/artifacts/${appId}/public/config/app_settings`;
+    const CONFIG_DOC_ID = 'main';
+
+    // Function to ensure a default configuration exists
+    const initializeAppConfig = useCallback(async (firestore) => {
+        const configRef = doc(firestore, CONFIG_DOC_PATH, CONFIG_DOC_ID);
+        try {
+            const docSnap = await getDoc(configRef);
+            if (!docSnap.exists()) {
+                const defaultConfig = {
+                    titleText: "MyBro",
+                    sloganText: "Safety First",
+                    logoUrl: `https://placehold.co/150x40/003366/FFCC00?text=MYBRO+LOGO`,
+                    updatedAt: serverTimestamp()
+                };
+                await setDoc(configRef, defaultConfig);
+                setAppConfig(defaultConfig);
+                console.log("Default configuration initialized.");
+            }
+        } catch (error) {
+            console.error("Error initializing config:", error);
+        }
+    }, [appId]);
+
+    // --- FIREBASE INITIALIZATION & AUTHENTICATION ---
+    useEffect(() => {
+        setLogLevel('Debug');
+        try {
+            const app = initializeApp(firebaseConfig);
+            const firestore = getFirestore(app);
+            const userAuth = getAuth(app);
+            
+            setDb(firestore);
+            setAuth(userAuth);
+            
+            // Set up initial config if needed
+            initializeAppConfig(firestore);
+
+            const unsubscribe = onAuthStateChanged(userAuth, (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                    const urlParams = new URLSearchParams(window.location.search);
+                    const initialView = urlParams.get('view');
+                    if (initialView && ['ReportHazard', 'MyCheckIns', 'Home'].includes(initialView)) {
+                        setView(initialView);
+                        window.history.replaceState(null, null, window.location.pathname);
+                    }
+                    setIsAuthReady(true);
+                } else {
+                    (async () => {
+                        try {
+                            if (initialAuthToken) {
+                                await signInWithCustomToken(userAuth, initialAuthToken);
+                            } else {
+                                await signInAnonymously(userAuth);
+                            }
+                        } catch (error) {
+                            console.error("Firebase Sign-In Failed:", error);
+                            setIsAuthReady(true);
+                        }
+                    })();
+                }
+            });
+
+            return () => unsubscribe();
+        } catch (error) {
+            console.error("Firebase Initialization Failed:", error);
+            setIsLoading(false);
+            setMessage({ type: 'error', text: "Error: Failed to initialize database services." });
+        }
+    }, [initializeAppConfig]);
+
+    // --- FIRESTORE REAL-TIME DATA LISTENERS ---
+    useEffect(() => {
+        if (!db || !isAuthReady || !userId) {
+            if (!db && isLoading) return; 
+            if (isAuthReady && !userId && isLoading) { return; }
+            setIsLoading(false);
+            return;
+        }
+
+        setIsLoading(true);
+        
+        // --- 0. App Configuration Listener (NEW) ---
+        const configRef = doc(db, CONFIG_DOC_PATH, CONFIG_DOC_ID);
+        const unsubscribeConfig = onSnapshot(configRef, (docSnap) => {
+            if (docSnap.exists()) {
+                setAppConfig(docSnap.data());
+            } else {
+                // If it somehow doesn't exist, re-run initialization (safe check)
+                initializeAppConfig(db); 
+            }
+        }, (error) => {
+            console.error("Error fetching config:", error);
+            setMessage({ type: 'error', text: `Error fetching app configuration: ${error.message}` });
+        });
+
+
+        // --- 1. Public Hazards Listener (Real-time feed) ---
+        const hazardsPath = `/artifacts/${appId}/public/data/mybro_hazards`;
+        const hazardsQuery = query(
+            collection(db, hazardsPath),
+            limit(10)
+        );
+
+        const unsubscribeHazards = onSnapshot(hazardsQuery, (snapshot) => {
+            const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            data.sort((a, b) => (b.timestamp?.toDate() || 0) - (a.timestamp?.toDate() || 0));
+            setRecentHazards(data);
+            setIsLoading(false);
+        }, (error) => {
+            console.error("Error fetching hazards:", error);
+            setMessage({ type: 'error', text: `Error fetching hazards: ${error.message}` });
+            setIsLoading(false);
+        });
+
+        // --- 2. Private Check-Ins Listener (Personal Log) ---
+        const checkInsPath = `/artifacts/${appId}/users/${userId}/mybro_checkins`;
+        const checkInsQuery = query(
+            collection(db, checkInsPath)
+        );
+
+        const unsubscribeCheckIns = onSnapshot(checkInsQuery, (snapshot) => {
+            const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            data.sort((a, b) => (b.timestamp?.toDate() || 0) - (a.timestamp?.toDate() || 0));
+            setMyCheckIns(data);
+            setIsLoading(false);
+        }, (error) => {
+            console.error("Error fetching check-ins:", error);
+            setMessage({ type: 'error', text: `Error fetching check-ins: ${error.message}` });
+            setIsLoading(false);
+        });
+
+        return () => {
+            unsubscribeConfig();
+            unsubscribeHazards();
+            unsubscribeCheckIns();
+        };
+    }, [db, isAuthReady, userId, initializeAppConfig]);
+
+    // --- MESSAGE & DATE UTILS ---
+
+    const showMessage = (text, type = 'success', details = null) => {
+        setMessage({ text, type, details });
+        if (type !== 'share_prompt') {
+            setTimeout(() => setMessage(null), 5000);
+        }
+    };
+
+    const formatDate = (timestamp) => {
+        if (!timestamp) return 'Loading...';
+        const date = timestamp.toDate ? timestamp.toDate() : new Date(timestamp);
+        return date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) + ', ' + date.toLocaleDateString();
+    };
+
+
+    // --- QR CODE SCANNING LOGIC ---
+
+    const startQrScanner = () => {
+        if (typeof window.Html5QrcodeScanner === 'undefined') {
+            showMessage("Scanner library not loaded. Please try refreshing.", 'error');
+            return;
+        }
+
+        setIsScanning(true);
+        setScannedLocation(''); 
+
+        stopQrScanner();
+        
+        const Html5QrcodeScanner = window.Html5QrcodeScanner;
+        
+        const html5QrcodeScanner = new Html5QrcodeScanner(
+            "reader", 
+            { 
+                fps: 10, 
+                qrbox: { width: 250, height: 250 }, 
+                disableFlip: false, 
+            },
+            /* verbose= */ false
+        );
+
+        scannerRef.current = html5QrcodeScanner;
+
+
+        const onScanSuccess = (decodedText, decodedResult) => {
+            html5QrcodeScanner.clear().then(() => {
+                setIsScanning(false);
+                setScannedLocation(decodedText);
+                showMessage(`QR Scanned: ${decodedText}`);
+                scannerRef.current = null;
+            }).catch(error => {
+                console.error("Failed to stop scanner after success:", error);
+            });
+        };
+
+        const onScanError = (errorMessage) => {
+            // console.warn(`QR Scan Error: ${errorMessage}`);
+        };
+
+        html5QrcodeScanner.render(onScanSuccess, onScanError);
+    };
+
+    const stopQrScanner = () => {
+        if (scannerRef.current) {
+            scannerRef.current.clear().then(() => {
+                console.log("Scanner stopped successfully.");
+                setIsScanning(false);
+                scannerRef.current = null;
+            }).catch(error => {
+                console.warn("Could not stop scanner gracefully (might not be running):", error);
+                setIsScanning(false);
+                scannerRef.current = null;
+            });
+        } else {
+             setIsScanning(false);
+        }
+    };
+
+    // Cleanup effect: Ensure scanner stops when the component unmounts or view changes away from ReportHazard
+    useEffect(() => {
+        if (view !== 'ReportHazard' && scannerRef.current) {
+            stopQrScanner();
+        }
+        return () => {
+            stopQrScanner();
+        };
+    }, [view]);
+
+
+    // --- ACTION HANDLERS ---
+
+    const handleReportHazard = async (e) => {
+        e.preventDefault();
+        const form = e.target;
+        const location = scannedLocation || form.location.value; 
+        const description = form.description.value;
+
+        if (!location || !description || !db || !userId) {
+            showMessage("Please provide the location (via scan or manual input) and description.", 'error');
+            return;
+        }
+
+        try {
+            const hazardsPath = `/artifacts/${appId}/public/data/mybro_hazards`;
+            const docRef = await addDoc(collection(db, hazardsPath), {
+                location,
+                description,
+                reporterId: userId,
+                timestamp: serverTimestamp(),
+                status: 'Reported',
+            });
+            
+            const reportData = {
+                id: docRef.id,
+                location,
+                description,
+                reporterId: userId,
+                timestamp: new Date().toISOString()
+            };
+            
+            showMessage(`Hazard reported successfully! ID: ${docRef.id}`, 'share_prompt', reportData);
+            
+            setScannedLocation(''); 
+            form.reset(); 
+        } catch (error) {
+            console.error("Error reporting hazard:", error);
+            showMessage(`Error submitting report: ${error.message}`, 'error');
+        }
+    };
+    
+    const handleShareReport = (report) => {
+        const subject = encodeURIComponent(`🚨 NEW HAZARD REPORT - ${report.location}`);
+        const body = encodeURIComponent(
+            `Hazard Report Details (MyBro Campaign):\n\n` +
+            `Location: ${report.location}\n` +
+            `Description:\n${report.description}\n\n` +
+            `Report ID: ${report.id}\n` +
+            `Reported By: ${report.reporterId}\n` +
+            `Timestamp: ${formatDate(new Date(report.timestamp))}\n\n` +
+            `Please take immediate action.`
+        );
+        window.location.href = `mailto:safety-team@company.com?subject=${subject}&body=${body}`;
+        
+        setMessage(null);
+        setView('Home');
+    };
+    
+    const handleCheckIn = async (e) => {
+        e.preventDefault();
+        const form = e.target;
+        const recipientName = form.recipient.value;
+        const checkInMessage = form.message.value;
+
+        if (!recipientName || !checkInMessage || !db || !userId) {
+            showMessage("Please fill out both the recipient's name and your message.", 'error');
+            return;
+        }
+
+        try {
+            const checkInsPath = `/artifacts/${appId}/users/${userId}/mybro_checkins`;
+            await addDoc(collection(db, checkInsPath), {
+                recipientName,
+                message: checkInMessage,
+                timestamp: serverTimestamp(),
+            });
+            showMessage(`Check-in recorded for ${recipientName}. Great job!`);
+            form.reset();
+        } catch (error) {
+            console.error("Error recording check-in:", error);
+            showMessage(`Error recording check-in: ${error.message}`, 'error');
+        }
+    };
+    
+    const handleResolveHazard = async (hazardId) => {
+        if (!db) return;
+        try {
+            const hazardsPath = `/artifacts/${appId}/public/data/mybro_hazards`;
+            const docRef = doc(db, hazardsPath, hazardId);
+            await updateDoc(docRef, {
+                status: 'Resolved',
+                resolvedAt: serverTimestamp(),
+            });
+            showMessage(`Hazard ${hazardId} marked as Resolved.`);
+        } catch (error) {
+            console.error("Error resolving hazard:", error);
+            showMessage(`Error resolving hazard: ${error.message}`, 'error');
+        }
+    };
+    
+    // --- VIEW COMPONENTS ---
+
+    const HazardReportView = () => (
+        <div className="p-6">
+            <h2 className="text-3xl font-bold text-navy mb-6">🚨 Report a Hazard</h2>
+            <p className="text-gray-600 mb-6">Use the scanner or manually enter the location details.</p>
+            
+            {isScanning ? (
+                // QR Scanner View
+                <div className="space-y-4">
+                    <div id="reader" className="w-full aspect-square border-4 border-yellow-500 rounded-lg">
+                        {/* QR Code Scanner will render here */}
+                    </div>
+                    <p className="text-center text-sm text-gray-600">Align the QR code within the box.</p>
+                    <button 
+                        onClick={stopQrScanner}
+                        className="w-full bg-red-500 hover:bg-red-600 text-white font-bold py-3 rounded-lg shadow-md transition duration-300 transform active:scale-95 flex items-center justify-center space-x-2"
+                    >
+                        <span>Cancel Scan</span>
+                    </button>
+                </div>
+            ) : (
+                // Report Form View
+                <form onSubmit={handleReportHazard} className="space-y-4">
+                    <div className="space-y-2">
+                        <label className="text-sm font-medium text-gray-700 block">Location (QR Scan or Manual)</label>
+                        <div className="flex space-x-2">
+                            <input 
+                                name="location" 
+                                placeholder="Specific Location" 
+                                required
+                                value={scannedLocation}
+                                onChange={(e) => setScannedLocation(e.target.value)}
+                                className="flex-grow p-3 border-2 border-yellow-500 rounded-lg focus:ring-navy focus:border-navy transition duration-200"
+                            />
+                            <button 
+                                type="button" 
+                                onClick={startQrScanner}
+                                className="bg-navy hover:bg-blue-800 text-white p-3 rounded-lg shadow-md transition duration-300 active:scale-95"
+                                title="Scan QR Code"
+                            >
+                                <QrCode className="w-5 h-5"/>
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <textarea 
+                        name="description" 
+                        placeholder="Detailed Description of the Hazard" 
+                        rows="4" 
+                        required
+                        className="w-full p-3 border-2 border-yellow-500 rounded-lg focus:ring-navy focus:border-navy transition duration-200"
+                    ></textarea>
+                    <button 
+                        type="submit"
+                        className="w-full bg-yellow-500 hover:bg-yellow-600 text-navy font-bold py-3 rounded-lg shadow-md transition duration-300 transform active:scale-95 flex items-center justify-center space-x-2"
+                    >
+                        <AlertTriangle className="w-5 h-5"/>
+                        <span>Submit Hazard Report</span>
+                    </button>
+                </form>
+            )}
+        </div>
+    );
+
+    const CheckInsView = () => (
+        <div className="p-6">
+            <h2 className="text-3xl font-bold text-navy mb-6">🤝 My Check-Ins Log</h2>
+            <p className="text-gray-600 mb-6">Record when you actively look out for a coworker (your "Bro").</p>
+            
+            <form onSubmit={handleCheckIn} className="space-y-4 mb-8 p-4 border-2 border-blue-100 rounded-lg bg-blue-50">
+                <h3 className="text-xl font-semibold text-blue-700">Log a New Check-In</h3>
+                <input 
+                    name="recipient" 
+                    placeholder="Name of Coworker Checked On" 
+                    required
+                    className="w-full p-3 border rounded-lg focus:ring-blue-500 focus:border-blue-500"
+                />
+                <textarea 
+                    name="message" 
+                    placeholder="What did you do/notice? (e.g., Reminded them to wear gloves, cleared their path)" 
+                    rows="2" 
+                    required
+                    className="w-full p-3 border rounded-lg focus:ring-blue-500 focus:border-blue-500"
+                ></textarea>
+                <button 
+                    type="submit"
+                    className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-lg shadow-md transition duration-300 transform active:scale-95 flex items-center justify-center space-x-2"
+                >
+                    <CheckCircle className="w-5 h-5"/>
+                    <span>Log MyBro Check-In</span>
+                </button>
+            </form>
+
+            <h3 className="text-xl font-bold text-navy mt-8 border-b pb-2">Recent Check-In History</h3>
+            <div className="space-y-3 mt-4 max-h-60 overflow-y-auto">
+                {myCheckIns.length === 0 ? (
+                    <p className="text-gray-500 italic">No check-ins recorded yet. Be a MyBro today!</p>
+                ) : (
+                    myCheckIns.map(item => (
+                        <div key={item.id} className="bg-white p-3 rounded-lg shadow-sm border-l-4 border-blue-500">
+                            <p className="font-semibold text-blue-600">Checked on: {item.recipientName}</p>
+                            <p className="text-sm text-gray-700">{item.message}</p>
+                            <p className="text-xs text-gray-400 mt-1">{formatDate(item.timestamp)}</p>
+                        </div>
+                    ))
+                )}
+            </div>
+        </div>
+    );
+
+    const HomeView = () => (
+        <div className="p-6 space-y-8">
+            {/* User Info Card */}
+            <div className="bg-navy p-5 rounded-xl shadow-lg text-white">
+                <div className="flex items-center space-x-3">
+                    <User className="w-8 h-8 text-yellow-500"/>
+                    <div>
+                        <p className="text-lg font-medium">Welcome, MyBro!</p>
+                        <p className="text-xs font-mono opacity-75 break-all">ID: {userId || 'Authenticating...'}</p>
+                    </div>
+                </div>
+                <div className="mt-4 pt-3 border-t border-white/20">
+                    <p className="text-sm font-semibold">Quick Action Link:</p>
+                    <div className="flex items-center space-x-2 bg-white/10 p-2 rounded-lg mt-1 text-sm overflow-x-auto">
+                         <Link className="w-4 h-4 flex-shrink-0"/>
+                         <span className="truncate">
+                             {window.location.origin + window.location.pathname + '?view=ReportHazard'}
+                         </span>
+                    </div>
+                    <p className="text-xs mt-1 opacity-75">Share this link to instantly open the report form.</p>
+                </div>
+            </div>
+
+            {/* Safety Motto */}
+            <div className="text-center bg-yellow-100 p-4 rounded-lg border-2 border-yellow-500">
+                <p className="text-2xl font-extrabold text-navy">WE LOOK AFTER EACH OTHER</p>
+                <p className="text-sm text-gray-600 mt-1">That's the MyBro promise.</p>
+            </div>
+
+            {/* Recent Hazards List */}
+            <div>
+                <h3 className="text-xl font-bold text-navy flex items-center space-x-2 border-b-2 pb-2 mb-3">
+                    <ListTodo className="w-5 h-5"/>
+                    <span>Recent Site Hazards ({recentHazards.length})</span>
+                </h3>
+                <div className="space-y-3 max-h-80 overflow-y-auto">
+                    {recentHazards.length === 0 ? (
+                        <p className="text-gray-500 italic">No recent hazards reported. Stay vigilant!</p>
+                    ) : (
+                        recentHazards.map(hazard => (
+                            <div key={hazard.id} className={`p-3 rounded-lg shadow-md transition duration-150 ${hazard.status === 'Resolved' ? 'bg-green-100 border-l-4 border-green-500' : 'bg-red-100 border-l-4 border-red-500'}`}>
+                                <div className="flex justify-between items-start">
+                                    <div>
+                                        <p className="font-bold text-gray-800">{hazard.location}</p>
+                                        <p className="text-sm text-gray-600 mt-1">{hazard.description}</p>
+                                        <p className="text-xs text-gray-400 mt-1">Reported: {formatDate(hazard.timestamp)}</p>
+                                    </div>
+                                    <div className="flex-shrink-0">
+                                        {hazard.status === 'Resolved' ? (
+                                            <span className="text-green-700 font-semibold text-sm">RESOLVED</span>
+                                        ) : (
+                                            <button 
+                                                onClick={() => handleResolveHazard(hazard.id)}
+                                                className="text-red-600 bg-white border border-red-300 text-xs py-1 px-2 rounded-full hover:bg-red-100 transition duration-150 active:scale-95"
+                                            >
+                                                Resolve
+                                            </button>
+                                        )}
+                                    </div>
+                                </div>
+                            </div>
+                        ))
+                    )}
+                </div>
+            </div>
+        </div>
+    );
+
+    // --- MAIN RENDER LOGIC ---
+    let CurrentView;
+    switch (view) {
+        case 'ReportHazard':
+            CurrentView = <HazardReportView />;
+            break;
+        case 'MyCheckIns':
+            CurrentView = <CheckInsView />;
+            break;
+        case 'Home':
+        default:
+            CurrentView = <HomeView />;
+            break;
+    }
+    
+    // Default config values while loading
+    const currentTitle = appConfig?.titleText || 'MyBro';
+    const currentSlogan = appConfig?.sloganText || 'Safety First';
+    const currentLogoUrl = appConfig?.logoUrl || '';
+
+    return (
+        <div className="min-h-screen bg-gray-100 flex flex-col items-center p-4">
+            {/* Load QR Code Library globally BEFORE main app logic */}
+            <script src="https://unpkg.com/html5-qrcode"></script>
+
+            {/* Custom Tailwind Configuration */}
+            <script src="https://cdn.tailwindcss.com"></script>
+            <script>{`
+                tailwind.config = {
+                    theme: {
+                        extend: {
+                            colors: {
+                                'navy': '#003366', // Corporate Navy Blue
+                                'yellow': {
+                                    100: '#FFFBEA',
+                                    500: '#FFCC00', // Safety Yellow
+                                    600: '#E6B800',
+                                },
+                            }
+                        }
+                    }
+                }
+            `}</script>
+            
+            <div className="w-full max-w-md bg-white rounded-xl shadow-2xl overflow-hidden flex flex-col h-[85vh]">
+                {/* Header/Title - Dynamically displays Logo or Text */}
+                <header className="bg-navy p-4 text-white shadow-md flex justify-between items-center">
+                    <div className="flex items-center space-x-2">
+                        {currentLogoUrl ? (
+                            <img 
+                                src={currentLogoUrl} 
+                                alt={`${currentTitle} Logo`} 
+                                className="h-8 object-contain rounded-sm"
+                                onError={(e) => { e.target.onerror = null; e.target.style.display = 'none'; }} // Fallback on error
+                            />
+                        ) : (
+                            <h1 className="text-2xl font-bold tracking-widest">{currentTitle}</h1>
+                        )}
+                    </div>
+                    <span className="text-yellow-500 font-medium">{currentSlogan}</span>
+                </header>
+
+                {/* Message Banner */}
+                {message && (
+                    <div className={`p-3 text-center text-sm font-medium transition-all duration-300 
+                        ${message.type === 'error' ? 'bg-red-500 text-white' : 
+                          message.type === 'share_prompt' ? 'bg-green-500 text-white' : 'bg-yellow-500 text-navy'}`
+                    }>
+                        <p>{message.text}</p>
+                        {message.type === 'share_prompt' && message.details && (
+                            <button
+                                onClick={() => handleShareReport(message.details)}
+                                className="mt-2 w-full bg-white text-green-700 font-bold py-2 rounded-lg shadow flex items-center justify-center space-x-2 hover:bg-gray-100 active:scale-95"
+                            >
+                                <Mail className="w-5 h-5"/>
+                                <span>Share Report via Email</span>
+                            </button>
+                        )}
+                    </div>
+                )}
+                
+                {/* Main Content Area */}
+                <main className="flex-grow overflow-y-auto">
+                    {(isLoading && !appConfig) && ( // Show loading only if initial data/config is missing
+                         <div className="absolute inset-0 flex items-center justify-center bg-white/70 z-50">
+                            <div className="animate-spin rounded-full h-12 w-12 border-b-4 border-yellow-500"></div>
+                            <p className="ml-3 text-navy font-semibold">Loading data...</p>
+                         </div>
+                    )}
+                    {CurrentView}
+                </main>
+
+                {/* Mobile Bottom Navigation */}
+                <nav className="flex justify-around border-t border-gray-200 bg-white p-2 shadow-inner">
+                    <NavButton 
+                        icon={Home} 
+                        label="Home" 
+                        isActive={view === 'Home'} 
+                        onClick={() => {stopQrScanner(); setMessage(null); setView('Home');}}
+                    />
+                    <NavButton 
+                        icon={AlertTriangle} 
+                        label="Report" 
+                        isActive={view === 'ReportHazard'} 
+                        onClick={() => {stopQrScanner(); setMessage(null); setView('ReportHazard');}}
+                    />
+                    <NavButton 
+                        icon={CheckCircle} 
+                        label="Check-In" 
+                        isActive={view === 'MyCheckIns'} 
+                        onClick={() => {stopQrScanner(); setMessage(null); setView('MyCheckIns');}}
+                    />
+                </nav>
+            </div>
+            
+            {/* Note for User */}
+            <p className="mt-4 text-xs text-gray-500 max-w-md text-center">
+                NOTE: Hazard reports are public data, check-ins are private.
+            </p>
+        </div>
+    );
+};
+
+// --- HELPER COMPONENT: NavButton ---
+const NavButton = ({ icon: Icon, label, isActive, onClick }) => (
+    <button 
+        onClick={onClick} 
+        className={`flex flex-col items-center p-2 rounded-lg transition duration-200 w-1/3 active:scale-95 ${
+            isActive ? 'text-navy bg-yellow-100' : 'text-gray-500 hover:text-navy hover:bg-gray-50'
+        }`}
+    >
+        <Icon className="w-6 h-6 mb-1" />
+        <span className="text-xs font-medium">{label}</span>
+    </button>
+);
+
+export default App;
+
